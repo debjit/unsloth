@@ -1,12 +1,14 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 
-"""Colab helpers for Unsloth Studio. Uses Colab's built-in proxy."""
+"""Colab/Kaggle helpers for Unsloth Studio. Uses Colab's built-in proxy."""
 
 from pathlib import Path
+import os
 import sys
 
-# Seed platform._sys_version_cache before a conda Python crash: https://github.com/python/cpython/issues/102396
+# Seed platform._sys_version_cache before attrs->rich->structlog->platform crash on conda Python.
+# See: https://github.com/python/cpython/issues/102396
 _backend_dir = str(Path(__file__).parent)
 if _backend_dir not in sys.path:
     sys.path.insert(0, _backend_dir)
@@ -19,7 +21,10 @@ logger = get_logger(__name__)
 
 
 def get_colab_url(port: int = 8888) -> str:
-    """Colab proxy URL; retries 3x for a real HTTPS URL, else falls back to localhost."""
+    """Get the Colab proxy URL for a port.
+
+    Retries 3x validating a real HTTPS Colab URL; falls back to localhost on failure.
+    """
     import time as _time
 
     fallback = f"http://localhost:{port}"
@@ -64,7 +69,11 @@ def _is_colab_proxy_url(url: str, port: int) -> bool:
 
 
 def _is_colab_runtime() -> bool:
-    """True on hosted Colab kernels; reuses main's Colab detector since no single env var is always set."""
+    """True on a hosted Colab notebook kernel.
+
+    Reuses the backend's main Colab detector (``/content`` + Colab env / ``google.colab``)
+    instead of a single env var, which is not always present on hosted runtimes.
+    """
     try:
         from main import _IS_COLAB
         return bool(_IS_COLAB)
@@ -116,7 +125,12 @@ def _clear_colab_login_credentials() -> None:
 
 
 def _colab_credentials_still_valid(username: str, password: str) -> bool:
-    """True when password still matches the admin hash, so a changed password is never redisplayed."""
+    """True when *password* still matches the stored admin hash.
+
+    Guards against redisplaying a cached first-run password after the user has
+    changed the admin password through the app, which would print credentials
+    that no longer authenticate to the current Cloudflare tunnel.
+    """
     try:
         from auth.storage import get_user_and_secret
         from auth.hashing import verify_password
@@ -134,17 +148,89 @@ def _colab_credentials_still_valid(username: str, password: str) -> bool:
         return False
 
 
+def _is_kaggle_runtime() -> bool:
+    """True on a Kaggle notebook kernel (secret store, ephemeral /kaggle/working)."""
+    try:
+        from cloudflare_tunnel import running_on_kaggle
+        return bool(running_on_kaggle())
+    except Exception:
+        return bool(
+            os.environ.get("KAGGLE_KERNEL_RUN_TYPE")
+            or os.environ.get("KAGGLE_URL_BASE")
+            or os.path.isdir("/kaggle/working")
+        )
+
+
+def _is_hosted_notebook() -> bool:
+    """True on Colab or Kaggle, where Studio is launched from a notebook cell."""
+    return _is_colab_runtime() or _is_kaggle_runtime()
+
+
+_KAGGLE_SECRET_ENV = (
+    ("CLOUDFLARE_TUNNEL_TOKEN", ("CLOUDFLARE_TUNNEL_TOKEN",)),
+    ("CLOUDFLARE_TUNNEL_URL", ("CLOUDFLARE_TUNNEL_URL",)),
+    ("UNSLOTH_STUDIO_ADMIN_PASSWORD", ("UNSLOTH_STUDIO_ADMIN_PASSWORD", "ADMIN_PASSWORD")),
+    ("UNSLOTH_STUDIO_AUTH_TOKEN", ("UNSLOTH_STUDIO_AUTH_TOKEN",)),
+)
+
+
+def _apply_kaggle_secrets() -> None:
+    """Copy Kaggle Add-ons → Secrets into env so Studio can reuse them every session.
+
+    Skips names already set in the environment. Missing secrets are ignored so a
+    partial store still works.
+    """
+    if not _is_kaggle_runtime():
+        return
+    try:
+        from kaggle_secrets import UserSecretsClient
+        client = UserSecretsClient()
+    except Exception:
+        return
+    for env_name, secret_names in _KAGGLE_SECRET_ENV:
+        if (os.environ.get(env_name) or "").strip():
+            continue
+        for secret_name in secret_names:
+            try:
+                value = client.get_secret(secret_name)
+            except Exception:
+                continue
+            if value and str(value).strip():
+                os.environ[env_name] = str(value).strip()
+                break
+
+
+def _has_named_tunnel_token() -> bool:
+    try:
+        from cloudflare_tunnel import named_tunnel_token
+        return bool(named_tunnel_token())
+    except Exception:
+        return bool((os.environ.get("CLOUDFLARE_TUNNEL_TOKEN") or "").strip())
+
+
 def _colab_wants_cloudflare(cloudflare: "bool | None") -> bool:
-    """Resolve whether to open a Cloudflare tunnel. ``None`` auto-enables on real Colab (the in-cell
-    proxy embed is often blank); pass ``False`` to opt out."""
+    """Resolve whether to open a Cloudflare tunnel.
+
+    ``None`` auto-enables on real Colab (the in-cell proxy embed is often blank)
+    and on Kaggle when a named-tunnel token is present; pass ``False`` to opt out.
+    """
     if cloudflare is not None:
         return cloudflare
+    if _is_kaggle_runtime() and _has_named_tunnel_token():
+        return True
     return _is_colab_runtime()
 
 
 def _finalize_colab_admin_password() -> "tuple[str, str] | None":
-    """Later runs re-display stored credentials; whoever can read this cell already controls the runtime."""
-    if not _is_colab_runtime():
+    """Clear the bootstrap-password gate on Colab/Kaggle so Cloudflare tunnels can start.
+
+    Returns ``(username, password)`` for display in the notebook. A persistent
+    ``UNSLOTH_STUDIO_ADMIN_PASSWORD`` (Kaggle secret) is preferred over a random
+    bootstrap password. On first Colab run the random admin password is finalized;
+    on later runs the stored credentials are re-displayed. Anyone who can read
+    this cell already controls the runtime.
+    """
+    if not _is_hosted_notebook():
         return None
     try:
         from auth.storage import (
@@ -152,6 +238,7 @@ def _finalize_colab_admin_password() -> "tuple[str, str] | None":
             ensure_default_admin,
             generate_bootstrap_password,
             get_bootstrap_password,
+            persistent_admin_password,
             requires_password_change,
             update_password,
         )
@@ -164,11 +251,16 @@ def _finalize_colab_admin_password() -> "tuple[str, str] | None":
     try:
         ensure_default_admin()
         username = DEFAULT_ADMIN_USERNAME
+        persistent = persistent_admin_password()
+        if persistent:
+            _store_colab_login_credentials(username, persistent)
+            return username, persistent
         if not requires_password_change(username):
             creds = _load_colab_login_credentials()
             if creds is not None and _colab_credentials_still_valid(username, creds[1]):
                 return creds
-            # Password changed in the app, so the cached copy is stale.
+            # The admin password was changed through the app after the first run,
+            # so the cached copy is stale; drop it instead of printing dead credentials.
             _clear_colab_login_credentials()
             return None
         password = get_bootstrap_password() or generate_bootstrap_password()
@@ -195,11 +287,11 @@ def _colab_login_html(username: str, password: str) -> str:
             Unsloth Studio Login (Colab)
         </h2>
         <p style="color: #333333; margin: 0 0 12px 0; font-size: 14px; font-weight: bold;">
-            Log in as <code style="color: #000000 !important; background: #f3f3f3 !important;">{username}</code> with this password. This cell is visible only in
+            Log in as <code>{username}</code> with this password. This cell is visible only in
             your notebook session.
         </p>
         <p style="color: #333333; margin: 0; font-size: 14px; font-family: monospace; font-weight: bold;">
-            Password: <code style="color: #000000 !important; background: #fff176 !important; border: 2px solid #000000; padding: 2px 6px; border-radius: 4px;">{password}</code>
+            Password: <code>{password}</code>
         </p>
     </div>
     """
@@ -220,17 +312,22 @@ def _ready_card_html(
     has_cloudflare_link: bool = False,
     cloudflare_requested: bool = False,
 ) -> str:
-    """Never window.open ``*.prod.colab.dev`` URLs: they are session-scoped and 404 as a top-level tab."""
+    """Branded ready card for the in-notebook Studio view.
+
+    Colab ``*.prod.colab.dev`` proxy URLs are session-scoped and 404 when opened as a
+    top-level tab or on another device, so never ``window.open`` them. On real Colab the
+    Cloudflare link is the supported entry point because in-cell proxy embeds often stay blank.
+    """
     short_url = _short_colab_url(url, port)
     if _is_colab_runtime() or _is_colab_proxy_url(url, port):
         if has_cloudflare_link:
             embed_note = (
-                "Open Unsloth with the Cloudflare link above. In-cell proxy previews on "
+                "Open Studio with the Cloudflare link above. In-cell proxy previews on "
                 "current Colab often stay blank, so the tunnel link is the supported path."
             )
         elif cloudflare_requested:
             embed_note = (
-                "Could not open a Cloudflare tunnel, so Unsloth may be unreachable on Colab. "
+                "Could not open a Cloudflare tunnel, so Studio may be unreachable on Colab. "
                 "Check the logs above and re-run this cell. Pass "
                 '<code style="background:#f3f3f3;padding:2px 6px;border-radius:4px;">'
                 "cloudflare=True</code> after fixing any tunnel errors."
@@ -292,7 +389,12 @@ def show_link(
     has_cloudflare_link: bool = False,
     cloudflare_requested: bool = False,
 ):
-    """Ready card for the UI; Colab proxy URLs are informational only, since they 404 outside the cell."""
+    """Display a styled ready card for the UI.
+
+    Colab proxy URLs are informational only (no new-tab open; they 404 outside the cell);
+    non-proxy URLs keep a clickable open button. *_url* is an optional pre-fetched proxy
+    URL to avoid a second eval_js round-trip.
+    """
     from IPython.display import display, HTML
 
     url = _url if _url is not None else get_colab_url(port)
@@ -314,15 +416,17 @@ def _warn_colab_cloudflare_missing(*, use_cloudflare: bool, cloudflare_url: "str
     if not use_cloudflare or cloudflare_url or not _is_colab_runtime():
         return
     logger.warning(
-        "Colab Cloudflare tunnel unavailable — Unsloth is unlikely to be reachable in this "
+        "Colab Cloudflare tunnel unavailable — Studio is unlikely to be reachable in this "
         "notebook. Check the logs above for tunnel or auth errors, then re-run start()."
     )
 
 
 def _bootstrap_password_pending() -> bool:
-    """True while the default admin still owes a bootstrap-password change. While pending, a public
-    tunnel GET (no Origin) reads as same-origin and gets the injected password, so sharing the link
-    would leak admin access. Fails safe to pending."""
+    """True while the default admin still owes a bootstrap-password change.
+
+    While pending, a public tunnel GET (no Origin) reads as same-origin and gets the
+    injected password, so sharing the link would leak admin access. Fails safe to pending.
+    """
     try:
         from auth.storage import requires_password_change, DEFAULT_ADMIN_USERNAME
         return bool(requires_password_change(DEFAULT_ADMIN_USERNAME))
@@ -332,8 +436,11 @@ def _bootstrap_password_pending() -> bool:
 
 
 def start_cloudflare_tunnel(port: int) -> "str | None":
-    """Opens a Cloudflare quick tunnel to localhost:port (run_server suppresses it on Colab, so it
-    is started directly); refused while bootstrap password pending; failures give None."""
+    """Open a shareable Cloudflare quick tunnel to localhost:*port*, or None.
+
+    run_server suppresses the tunnel on Colab, so we start it directly. Refused while the
+    bootstrap password is pending; any failure collapses to None (Colab proxy still works).
+    """
     if _bootstrap_password_pending():
         logger.warning(
             "Cloudflare link not started: the admin account still has its temporary "
@@ -377,8 +484,10 @@ def _stop_cloudflare_tunnel() -> None:
 
 
 def _is_studio_healthy(port: int, timeout: float = 2.0) -> bool:
-    """True only if Unsloth Studio (not some other app) answers /api/health on *port*. The
-    service-marker check stops the reuse path reusing or tunneling a foreign process."""
+    """True only if Unsloth Studio (not some other app) answers /api/health on *port*.
+
+    The service-marker check stops the reuse path reusing or tunneling a foreign process.
+    """
     import json, urllib.request
     try:
         with urllib.request.urlopen(f"http://localhost:{port}/api/health", timeout = timeout) as r:
@@ -392,7 +501,11 @@ def _shareable_link_html(
     password: "str | None" = None,
     username: "str | None" = None,
 ) -> str:
-    """Password sits under the link; the username is always the default admin, so it reads inline."""
+    """Branded card for the shareable Cloudflare link, styled like the show_link banner.
+
+    *password* renders under the link so the credential sits in the card with the button
+    it unlocks. The username is always the default admin, so it reads inline.
+    """
     login_block = ""
     if password:
         login_block = f"""
@@ -400,10 +513,10 @@ def _shareable_link_html(
             Password
         </p>
         <p style="margin: 6px 0 0 0;"><code style="display: inline-block; font-size: 24px;
-            font-weight: 800; color: #000000 !important; background: #fff176 !important; border: 2px solid #000000;
+            font-weight: 800; text-decoration: underline; background: #f3f3f3;
             padding: 4px 10px; border-radius: 6px;">{password}</code></p>
         <p style="color: #666666; margin: 6px 0 0 0; font-size: 12px;">
-            Log in as <code style="color: #000000 !important; background: #f3f3f3 !important;">{username}</code> with this password. Shown only in your
+            Log in as <code>{username}</code> with this password. Shown only in your
             notebook session, and never included in the shared link.
         </p>"""
     return f"""
@@ -438,8 +551,12 @@ _COLAB_IFRAME_HEIGHT = 900
 
 
 def _embed_kernel_port_iframe(port: int) -> bool:
-    """Only trusted on real Colab: elsewhere google.colab can import and queue JS with no iframe, so
-    callers outside Colab must use the HTML iframe path."""
+    """Embed Studio via Colab's native kernel-port iframe helper.
+
+    Only trusted on a real Colab runtime: colabtools can import ``google.colab`` and
+    queue browser-side JS without appending an iframe, so callers outside Colab must use
+    the HTML iframe path instead.
+    """
     if not _is_colab_runtime():
         return False
     try:
@@ -500,8 +617,10 @@ def _show_and_embed(
     colab_login: "tuple[str, str] | None" = None,
     cloudflare_requested: bool = False,
 ):
-    """Render the Unsloth ready card + iframe for *port*. Prefer Colab's ``serve_kernel_port_as_iframe`` on real
-    Colab; raw HTML iframe is the fallback. Cloudflare cards stay clickable.
+    """Render the Unsloth ready card + iframe for *port*.
+
+    Prefer Colab's ``serve_kernel_port_as_iframe`` on real Colab; raw HTML iframe is the
+    fallback. Cloudflare cards stay clickable.
     """
     url = get_colab_url(port)
     logger.info(f"🌐 Unsloth Studio URL: {url}")
@@ -531,7 +650,8 @@ def _show_and_embed(
         except Exception as e:
             logger.info(f"Could not render Colab login card ({e}).")
 
-    # With a tunnel up the embed is skipped, and the proxy URL 404s outside this tab.
+    # With a tunnel up the embed below is skipped, so the ready card would only restate
+    # the link card and print a proxy URL that 404s outside this tab.
     skip_ready_card = _is_colab_runtime() and bool(cloudflare_url)
     if not skip_ready_card:
         try:
@@ -556,10 +676,23 @@ def _show_and_embed(
 
 
 def start(port: int = 8888, *, cloudflare: "bool | None" = None):
-    """cloudflare=None auto-enables the tunnel on Colab, where the in-cell proxy is often blank."""
+    """Start Unsloth Studio in Colab and display the URL.
+
+    Args:
+        port: Port to bind/serve on.
+        cloudflare: Shareable Cloudflare HTTPS link. ``None`` (default) auto-enables on
+            real Colab because the in-cell proxy embed is often blank; pass ``False`` to
+            skip the tunnel or ``True`` to force it on other runtimes.
+
+    Usage:
+        start()                    # Cloudflare link on Colab (auto); proxy iframe elsewhere
+        start(cloudflare=False)    # Colab proxy iframe only (often blank on current Colab)
+        start(cloudflare=True)     # force Cloudflare link on any runtime
+    """
     import time
 
     logger.info("🦥 Starting Unsloth Studio...")
+    _apply_kaggle_secrets()
     use_cloudflare = _colab_wants_cloudflare(cloudflare)
 
     # Fast path: already running (cell re-run); re-show link/iframe instead of rebinding the port.
